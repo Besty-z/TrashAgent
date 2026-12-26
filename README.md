@@ -1,279 +1,403 @@
 # TrashAgent
 
-> AI Agent 垃圾分类投放系统 · 架构初稿
+> AI Agent 垃圾分类投放终端系统 · 底座版 v0.1
 
-## 1. 项目简介
+## 1. 项目定位
 
-TrashAgent 面向垃圾投放场景，通过多角色 Agent 协作完成“感知投放物 → 分类决策 → 执行投放 → 记录结果”的处理链路。
+TrashAgent 是面向集中投放点的垃圾分类终端系统。**一个终端服务一组垃圾桶**，感知、控制器和输出设备由终端共享，不为每个桶重复建设硬件。
 
-系统将 AI 推理、业务规则和设备控制解耦：上层 Agent 关注感知与决策，下层适配器屏蔽模拟器、传感器和执行器差异，事件总线负责阶段之间的数据流转。
+当前版本只实现系统底座与抽象层：
 
-**当前阶段：架构初稿，尚未形成完整业务实现。**
+- 事件驱动消息总线。
+- 三类核心 Agent 的空实现骨架。
+- 模拟/硬件两套传感器适配接口。
+- 模型、输出设备、日志、指标和存储端口。
+- SQLite 默认事件存储。
+- 可注册、可绑定事件触发的扩展钩子。
 
-本文用于确立系统边界、模块职责和演进方向，是后续开发的架构基准。文中的目录、接口和事件名称均为规划约定，不代表代码已经落地。
+分类业务当前采用规则策略，基础感知归一化为字段透传；模型推理、真实硬件驱动和前端页面尚未实现。
 
-## 2. 设计目标
+## 2. 系统边界
 
-- **规则与 AI 协同**：规则保证基础分类行为可控，AI 提供复杂场景下的识别与推理能力。
-- **设备无关**：核心逻辑不依赖具体硬件、驱动或通信协议，模拟与真实设备共用业务链路。
-- **过程可追踪**：以统一事件和关联标识串联一次投放，支持问题复盘与效果评估。
-- **失败可恢复**：感知、决策、执行分别设置超时、重试和降级边界，避免单点异常演变为失控动作。
-- **能力可扩展**：通过稳定的扩展点接入新的感知来源、决策策略、执行设备和审计通道。
-- **安全优先**：低置信度、设备状态未知或执行失败时，不得继续执行高风险动作。
+### 2.1 系统内部
 
-## 3. 系统边界
+- 接收并追踪终端事件。
+- 协调 PerceptionAgent、DecisionAgent、MonitorAgent。
+- 提供统一感知事件、决策事件和动作指令契约。
+- 通过适配器连接模拟输入或真实设备。
+- 记录事件链路、结构化日志和基础指标。
+- 分发扩展钩子并隔离插件异常。
 
-### 3.1 系统内部职责
+### 2.2 系统外部
 
-- 接收投放事件及感知输入。
-- 对输入进行校验、标准化和上下文补充。
-- 调用分类规则或 AI 能力形成决策。
-- 将决策转换为统一的执行指令。
-- 处理执行结果、异常和必要的重试。
-- 记录关键事件、决策依据与最终状态。
+- 摄像头、人体感应、称重等传感器。
+- ESP32 或其他终端控制器。
+- 门体、舵机、语音和告警设备。
+- 可选的模型推理服务。
+- 后续可替换的数据库、审计和指标后端。
 
-### 3.2 系统外部依赖
+外部依赖只能通过 `adapters` 或 `storage` 接入，不进入 `core`。
 
-- 摄像头、传感器、称重装置等感知设备。
-- 电机、舵机、翻板等执行设备。
-- 设备驱动、通信协议和厂商 SDK。
-- 可选的模型推理服务、人工确认通道和外部审计系统。
+### 2.3 核心约束
 
-这些依赖通过适配器或扩展接口接入，不进入核心领域模型。设备型号、模型服务商和消息中间件在当前阶段均不绑定。
+1. **模块间只通过事件通信**：Agent、传感器和业务服务不直接互相调用。
+2. **core 不依赖外部 SDK**：只允许标准库和 Pydantic。
+3. **模式不改变领域契约**：模拟与硬件模式共用同一套事件和 Agent。
+4. **决策不操作设备**：DecisionAgent 只发布动作事件，输出适配器负责执行。
+5. **能力通过钩子扩展**：新增功能注册处理器和触发事件，不修改核心决策流。
+6. **失败显式化**：禁止把设备状态未知、模型不可用或执行超时当作成功。
 
-### 3.3 当前非目标
+## 3. 运行模式
 
-- 用户账户、运营平台和商业化功能。
-- 云端服务部署与集群运维。
-- 完整的数据持久化方案。
-- 具体分类数据库和法规规则库。
-- 多设备统一调度平台。
-
-## 4. 运行模式
-
-系统只有一套领域逻辑和 Agent 编排，模式差异由适配器承担。
-
-| 模式 | 输入来源 | 执行目标 | 主要用途 |
+| 模式 | 传感器适配器 | 执行目标 | 当前状态 |
 | --- | --- | --- | --- |
-| 模拟模式 | 模拟感知器或预置事件 | 虚拟执行器 | 验证事件契约、Agent 协作和异常路径 |
-| 硬件接入模式 | 真实传感器与设备适配器 | 真实执行器 | 设备联调和现场验证 |
+| `simulation` | `SimulatedSensorAdapter` | `SimulatedOutputDeviceAdapter` 确认动作完成 | 可运行，注入模拟帧即可走完整决策闭环 |
+| `hardware` | `HardwareSensorAdapter` | 真实输出适配器 | 仅生命周期骨架，不读写硬件 |
 
-### 4.1 模拟模式
+两种模式实现同一个 `SensorAdapter` 接口，并发布相同的 `SensorFrameReceivedEvent`。模式由 `.env` 中的 `TRASH_AGENT_RUN_MODE` 选择。
 
-- 不连接真实执行器，不产生物理动作。
-- 可配置感知样本、事件序列、执行延迟和故障注入。
-- 支持可复现的场景输入，结果通过虚拟执行器和审计记录反馈。
-- 不要求 GPU、硬件驱动、设备权限或外部服务密钥。
+硬件模式当前不会声明设备已连接；具体厂商 SDK、串口/GPIO/相机驱动和真实执行器在后续迭代接入。
 
-### 4.2 硬件接入模式
-
-- 启动时检查设备能力、连接状态和必要配置。
-- 将标准感知事件转换为设备输入，将标准执行指令转换为厂商协议。
-- 对设备超时、断连、状态未知和执行失败进行显式处理。
-- 执行器必须支持指令确认；不能确认结果时，不得默认执行成功。
-- 安全联锁和急停逻辑独立于 AI 决策，不可由扩展插件绕过。
-
-运行模式由配置选择。模式切换需要重新初始化适配器，不约定运行中热切换。
-
-## 5. 架构分层
+## 4. 架构分层
 
 ```text
-外部输入 / 设备
-        │
-        ▼
-接入适配层（simulation / hardware）
-        │  标准输入事件
-        ▼
-事件层（事件契约 / 总线 / 关联追踪）
-        │
-        ▼
-Agent 编排层（角色调度 / 状态机 / 超时控制）
-        │
-        ▼
-领域服务层（分类策略 / 安全规则 / 结果处理）
-        │
-        ├──────────────► 扩展层（能力提供者 / 阶段钩子）
-        │
-        ▼
-标准执行指令
-        │
-        ▼
-接入适配层 → 虚拟或真实执行器
+传感器适配器 ── SensorFrameReceivedEvent ──► 消息总线
+                                                   │
+PerceptionAgent ───────────────► PerceptionNormalizedEvent
+                                                   │
+DecisionAgent ─────────────────► ActionRequestedEvent
+                                                   │
+输出设备适配器 ───────────────► ActionCompletedEvent
+
+MonitorAgent  ◄── 全量事件
+EventStoreService ◄── 全量事件
+HookService ◄── 全量事件 / HookRequestedEvent
+HookActionConsumer ◄── HookCompletedEvent ──► ActionRequestedEvent / MetricRecordedEvent
 ```
 
-| 分层 | 职责 | 约束 |
-| --- | --- | --- |
-| 接入适配层 | 隔离设备协议、模拟输入与执行器差异 | 不承载分类业务规则 |
-| 事件层 | 定义事件结构、发布订阅和关联追踪 | 不直接操作设备 |
-| Agent 编排层 | 组织角色协作，管理流程状态和异常分支 | 不实现具体设备协议 |
-| 领域服务层 | 表达分类、安全、投放和结果处理规则 | 不承载流程状态，不依赖具体 Agent 或模型实现 |
-| 扩展层 | 提供可选能力与阶段拦截点 | 不得破坏安全边界和事件契约 |
-| 横切能力 | 配置、日志、指标、审计和错误处理 | 通过统一接口接入，避免散落式依赖 |
-
-主处理链路沿图中方向推进；领域服务保持独立，适配器和事件实现不得成为领域模型的依赖。跨层通信优先使用明确的数据契约，不允许适配器直接调用 Agent 内部逻辑。
-
-## 6. Agent 角色说明
-
-Agent 角色是逻辑职责划分，不要求每个角色都调用独立大模型。规则引擎、工作流或模型服务均可作为角色的实现方式。
-
-| 角色 | 职责 | 输出 |
-| --- | --- | --- |
-| 编排 Agent（Orchestrator） | 启动投放流程、调度角色、处理状态迁移和异常 | 下一阶段指令或终止状态 |
-| 感知 Agent（Perception） | 获取并标准化投放物特征，识别信息缺失或冲突 | 结构化感知结果 |
-| 决策 Agent（Decision） | 综合感知结果、规则和上下文形成分类建议 | 分类、置信度、理由及备选方案 |
-| 执行 Agent（Execution） | 校验决策与设备状态，生成并跟踪标准执行指令 | 执行状态和结果 |
-| 审计 Agent（Audit） | 汇总事件链、决策依据、异常和最终结果 | 可追踪的处置记录 |
-
-### 协作约束
-
-- 角色之间通过事件或应用接口通信，不共享可变内部状态。
-- 编排 Agent 是流程状态的唯一管理者。
-- 决策 Agent 不直接控制硬件，执行 Agent 不修改分类规则。
-- 置信度不足、输入冲突或必要信息缺失时，应进入人工确认或安全拒绝分支。
-- 每个角色必须能够报告超时、不可用和处理失败。
-
-## 7. 事件驱动机制
-
-### 7.1 事件契约
-
-事件采用统一事件信封（envelope），至少包含：
-
-- `event_id`：事件唯一标识。
-- `event_type`：事件类型。
-- `schema_version`：事件结构版本。
-- `occurred_at`：事件发生时间。
-- `correlation_id`：一次投放流程的关联标识。
-- `source`：事件来源角色或适配器。
-- `payload`：与事件类型对应的数据。
-
-### 7.2 核心事件
-
-以下为规划中的事件类型：
-
-| 事件 | 触发时机 | 后续处理 |
-| --- | --- | --- |
-| `DisposalStarted` | 投放流程启动 | 创建上下文并请求感知 |
-| `PerceptionCompleted` | 感知结果可用 | 校验结果并请求决策 |
-| `DecisionCompleted` | 分类决策形成 | 执行安全检查 |
-| `ExecutionRequested` | 决策允许执行 | 调用执行适配器 |
-| `ExecutionCompleted` | 执行器返回明确结果 | 更新流程状态并记录审计 |
-| `DisposalFinished` | 流程成功、拒绝或取消 | 归档本次处置记录 |
-| `FaultReported` | 任一阶段发生异常 | 按错误策略降级或终止 |
-
-### 7.3 处理原则
-
-- 当前阶段仅约定进程内事件契约，跨进程消息中间件不在初稿范围内。
-- 处理器必须幂等，重复事件不得造成重复投放。
-- 状态变更成功后再发布结果事件，避免提前通知下游。
-- 异步处理设置超时；不得依赖无限等待。
-- 异常事件保留原始错误上下文，不覆盖已完成的阶段结果。
-- 关键流程使用 `correlation_id` 串联，形成完整追踪链。
-
-## 8. 扩展钩子机制
-
-扩展用于增加能力或调整阶段行为，不用于绕过领域规则与安全约束。
-
-### 8.1 阶段钩子
-
-规划在以下边界提供钩子：
-
-- 感知前后：`before_perception` / `after_perception`
-- 决策前后：`before_decision` / `after_decision`
-- 执行前后：`before_execution` / `after_execution`
-- 异常处理：`on_error`
-
-### 8.2 能力接口
-
-| 接口 | 扩展方向 |
-| --- | --- |
-| `PerceptionProvider` | 新增传感器、视觉识别或多模态输入 |
-| `DecisionProvider` | 接入新模型、规则策略或外部知识源 |
-| `ExecutionProvider` | 接入新执行器或设备协议 |
-| `PolicyProvider` | 增加安全校验和业务约束 |
-| `AuditSink` | 将审计记录输出到日志、数据库或外部系统 |
-
-### 8.3 扩展约束
-
-- 扩展必须显式注册，并通过配置启用，禁止隐式扫描后自动执行。
-- 输入输出遵循统一契约，接口变更必须递增版本。
-- 每个钩子声明超时和失败策略，可选扩展失败不得阻断主流程，安全相关扩展失败必须阻断执行。
-- 钩子按确定顺序执行，不允许修改其他扩展的私有状态。
-- 扩展不得直接访问设备适配器或篡改流程状态。
-
-## 9. 目录说明
-
-以下为建议的目标目录，当前除 `README.md` 外尚未创建：
+### 4.1 目录结构
 
 ```text
 TrashAgent/
-├── README.md                  # 项目简介与架构基准
-├── docs/                      # 架构、事件契约和扩展规范
-├── src/
-│   ├── domain/                # 领域模型、分类与安全规则
-│   ├── application/           # 投放用例和流程服务
-│   ├── agents/                # Agent 角色与编排
-│   ├── events/                # 事件契约、总线与追踪
+├── .env.example
+├── pyproject.toml
+├── README.md
+├── trash_agent/
+│   ├── __main__.py
+│   ├── app.py
+│   ├── config/
+│   │   └── settings.py
+│   ├── core/
+│   │   ├── domain/
+│   │   │   └── enums.py
+│   │   ├── ports/
+│   │   │   └── repositories.py
+│   │   ├── agent.py
+│   │   ├── bus.py
+│   │   ├── events.py
+│   │   ├── hooks.py
+│   │   ├── models.py
+│   │   ├── observability.py
+│   │   └── records.py
+│   ├── agents/
+│   │   ├── perception.py
+│   │   ├── decision.py
+│   │   └── monitor.py
 │   ├── adapters/
-│   │   ├── simulation/        # 模拟感知与虚拟执行
-│   │   └── hardware/          # 真实设备驱动适配
-│   ├── extensions/            # 扩展接口、注册器与钩子
-│   └── config/                # 配置模型与模式定义
-├── tests/
-│   ├── unit/                  # 领域与角色单元测试
-│   ├── integration/           # 事件链和适配器集成测试
-│   └── simulation/            # 场景回放与异常路径测试
-└── scripts/                   # 本地开发辅助脚本
+│   │   ├── sensors/
+│   │   │   ├── base.py
+│   │   │   ├── simulated.py
+│   │   │   └── hardware.py
+│   │   ├── models/
+│   │   │   └── base.py
+│   │   ├── outputs/
+│   │   │   ├── base.py
+│   │   │   └── simulated.py
+│   │   └── observability/
+│   │       ├── logging.py
+│   │       └── metrics.py
+│   ├── services/
+│   │   ├── event_store.py
+│   │   └── hooks.py
+│   ├── extensions/
+│   │   ├── hooks/
+│   │   │   ├── __init__.py
+│   │   │   └── defaults.py
+│   │   ├── _coerce.py
+│   │   ├── hook_consumer.py
+│   │   └── registry.py
+│   └── storage/
+│       └── sqlite/
+│           └── repository.py
+└── tests/
+    ├── test_adapters.py
+    ├── test_agents.py
+    ├── test_app.py
+    ├── test_bus.py
+    ├── test_events.py
+    ├── test_hook_consumer.py
+    ├── test_hook_extensions.py
+    ├── test_hooks.py
+    └── test_storage.py
 ```
 
-具体包名和语言目录结构在技术选型后确定，但职责边界应保持不变。
+### 4.2 职责说明
 
-## 10. 开发迭代路线
+| 层 | 职责 | 依赖边界 |
+| --- | --- | --- |
+| `core` | 领域枚举、事件契约、Agent 基类、总线、仓储和可观测端口 | 不导入适配器、存储实现或第三方 SDK |
+| `agents` | 三类 Agent 的事件入口和业务占位函数 | 只依赖 `core` |
+| `adapters` | 隔离传感器、模型、输出设备、日志和指标实现 | 通过 `core` 端口与总线接入 |
+| `services` | 事件持久化投影、钩子事件分发 | 只通过事件协作，通过端口访问基础设施 |
+| `extensions` | 钩子注册与触发绑定 | 不进入核心决策调用链 |
+| `storage` | SQLite 事件仓储，后续可替换 MySQL | 实现 `core` 的 Repository 端口 |
+| `config` | 环境变量、`.env` 和运行参数 | 只在组合根读取 |
+| `app.py` | 创建对象、注册订阅、控制启停 | 唯一允许引用各层具体实现的组合根 |
 
-### 阶段一：契约与骨架
+## 5. 事件契约与消息总线
 
-- 确定领域模型、流程状态机和事件信封。
-- 定义 Agent 角色接口、运行模式接口与扩展点。
-- 建立配置加载、关联追踪和基础错误模型。
-- 完成目录骨架和单元测试边界。
+### 5.1 统一事件信封
 
-### 阶段二：模拟闭环
+所有消息都继承 `EventBase`，包含：
 
-- 实现模拟感知器、事件总线和虚拟执行器。
-- 打通投放、决策、执行、审计的最小链路。
-- 支持低置信度、感知失败、执行超时和重复事件。
-- 建立可复现的场景回放与结果断言。
+- `event_id`：事件唯一 ID。
+- `event_type`：事件枚举。
+- `schema_version`：契约版本。
+- `occurred_at`：带时区时间，统一转换为 UTC。
+- `correlation_id`：业务链路关联 ID。
+- `source`：事件来源。
+- `payload`：强类型 Pydantic 载荷。
 
-### 阶段三：决策能力
+事件和载荷均设置 `extra="forbid"`，避免 silently 接收未知字段。完整定义见 [core/events.py](trash_agent/core/events.py)。
 
-- 建立规则基线，再接入可选 AI 决策能力。
-- 完善置信度、解释信息和人工确认分支。
-- 建立分类评估集，记录规则与模型版本。
-- 保证模拟环境下可重复评估。
+### 5.2 事件枚举
 
-### 阶段四：硬件适配
+| `EventType` | 事件类 | 载荷类 |
+| --- | --- | --- |
+| `system.started` | `SystemStartedEvent` | `SystemStartedPayload` |
+| `system.stopped` | `SystemStoppedEvent` | `SystemStoppedPayload` |
+| `sensor.frame_received` | `SensorFrameReceivedEvent` | `SensorFramePayload` |
+| `perception.normalized` | `PerceptionNormalizedEvent` | `PerceptionPayload` |
+| `action.requested` | `ActionRequestedEvent` | `ActionRequestedPayload` |
+| `action.completed` | `ActionCompletedEvent` | `ActionCompletedPayload` |
+| `health.check_requested` | `HealthCheckRequestedEvent` | `HealthCheckRequestedPayload` |
+| `health.check_completed` | `HealthCheckCompletedEvent` | `HealthCheckCompletedPayload` |
+| `metric.recorded` | `MetricRecordedEvent` | `MetricRecordedPayload` |
+| `error.reported` | `ErrorReportedEvent` | `ErrorReportedPayload` |
+| `hook.requested` | `HookRequestedEvent` | `HookRequestedPayload` |
+| `hook.completed` | `HookCompletedEvent` | `HookCompletedPayload` |
 
-- 实现具体传感器和执行器适配器。
-- 完成设备状态检查、超时、断连和安全联锁。
-- 验证真实执行反馈与幂等控制。
-- 保留模拟模式作为回归与故障演练入口。
+`decode_event` 可根据 `event_type` 将存储文档恢复为强类型事件，供后续回放使用。
 
-### 阶段五：工程完善
+### 5.3 总线语义
 
-- 按需要引入持久化、跨进程事件和外部审计。
-- 完善指标、日志、恢复策略和事件版本兼容。
-- 根据实际负载优化模型调用、并发和资源占用。
+`AsyncioMessageBus` 是进程内异步总线：
 
-## 11. 环境前置说明
+- 支持按事件类型订阅和全量订阅。
+- 串行分发保证同一订阅者的事件顺序。
+- 每个处理器独立超时，异常转换为 `ErrorReportedEvent`。
+- 外部发布者在队列满时等待，形成背压。
+- 总线处理器内部发布衍生事件时，队列满会快速失败并打点，避免工作线程等待自身排空造成死锁。
+- `join()` 等待已入队事件及其衍生事件处理完成。
+- `stop()` 先排空队列，再结束工作线程。
 
-当前项目处于架构阶段，没有可运行代码，也不提供构建、测试或启动命令。
+总线不自动去重，订阅处理器必须基于 `event_id` 或业务命令 ID 保持幂等。
 
-技术选型确认后，再补充具体运行时、依赖和开发命令。现阶段遵循以下环境约定：
+## 6. Agent 角色
 
-- **开发基础**：Git，以及后续选定语言的运行时和包管理工具。
-- **模拟模式**：不要求硬件、GPU、设备驱动或外部服务凭据。
-- **硬件接入模式**：需要目标设备、厂商驱动或 SDK、相应的串口/GPIO/相机权限，以及可用的设备调试环境。
-- **模型能力**：本地推理需要相应算力和模型文件；外部推理服务需要网络与凭据，二者均通过适配接口接入。
-- **配置隔离**：开发、模拟和硬件配置分别管理，不在代码中写入设备地址、密钥等敏感信息。
-- **系统兼容性**：核心逻辑与设备适配分离，开发环境与边缘运行环境可独立选择。
+| Agent | 订阅 | 当前职责 | 后续职责 |
+| --- | --- | --- | --- |
+| `PerceptionAgent` | `SensorFrameReceivedEvent` | 归一化传感器帧并输出 `PerceptionNormalizedEvent` | 按模态注入归一化策略 |
+| `DecisionAgent` | `PerceptionNormalizedEvent` | 规则决策并输出 `ActionRequestedEvent` | 替换为模型策略、融合多模态 |
+| `MonitorAgent` | 全量事件 | 接收事件并调用监控占位函数 | 健康检查、指标、异常上报 |
 
-任何部署流程、服务编排和功能演示不在本文范围内。
+`PerceptionAgent` 当前做字段透传并单独抽取置信度；`DecisionAgent` 按 `WasteCategory` 映射投放口，输出开门、记录、语音或告警指令。二者都不直接操作设备，动作由输出适配器异步执行。基类统一处理订阅和生命周期，异常边界集中在消息总线。
+
+## 7. 适配器与存储
+
+### 7.1 适配器端口
+
+| 端口 | 关键能力 | 当前实现 |
+| --- | --- | --- |
+| `SensorAdapter` | `start`、`stop`、`publish_frame` | 模拟骨架、硬件骨架 |
+| `ModelAdapter` | `name`、`health_check` | 仅抽象接口，无推理实现 |
+| `OutputDeviceAdapter` | 消费 `ActionRequestedEvent`，输出执行结果 | `SimulatedOutputDeviceAdapter` 确认完成 |
+| `StructuredLogger` | `debug/info/warning/error` | 标准库 JSON 日志适配器 |
+| `MetricsSink` | `increment/gauge` | 内存指标实现 |
+
+`SensorAdapter.publish_frame` 负责把任意数据源转换为统一事件，感知 Agent 不需要知道数据来自模拟器、ESP32 还是摄像头。
+
+`OutputDeviceAdapter` 只处理声明支持的动作，执行结果通过 `ActionCompletedEvent` 返回，不向 DecisionAgent 直接回调。
+
+### 7.2 Repository 与 SQLite
+
+- `Repository[T]`：通用 `add/get` 端口。
+- `EventRepository`：增加按 `correlation_id` 回溯事件的方法。
+- `SqliteEventRepository`：默认实现，使用标准库 `sqlite3`。
+- 同步数据库调用通过 `asyncio.to_thread` 执行，避免阻塞事件循环。
+- 事件按 `event_id` 幂等写入。
+- 后续 MySQL 只需实现同一组端口方法，不修改 Agent 或服务契约。
+
+## 8. 可观测性
+
+- 每个发布事件都输出单行 JSON 日志，包含完整事件信封。
+- 总线自动增加 `events.published` 指标。
+- 队列拒绝和错误队列溢出具有独立指标。
+- 处理器异常和超时转换为统一错误事件。
+- `MonitorAgent` 预留健康检查、业务埋点和异常上报入口。
+
+日志和指标均通过 `core` 端口注入，后续可替换为文件、终端或远端实现。
+
+## 9. 扩展钩子
+
+内置钩子（`trash_agent/extensions/hooks/`，均为纯处理器，不持有总线或设备引用）：
+
+- `HUMAN_PRESENCE_WAKEUP`：人体感应唤醒，绑定 `sensor.frame_received` 且模态为 `human_presence`。
+- `BAG_TEAR_DETECTION`：破袋识别，绑定 `sensor.frame_received` 且模态为 `camera`。
+- `POINTS`：正确投放积分，绑定已分类的 `perception.normalized`。
+- `TTS`：按分类结果生成语音引导话术，绑定已分类的 `perception.normalized`。
+- `ALARM`：把错误上报转换为告警，绑定 `error.reported`。
+
+### 9.1 固定契约
+
+- 入参：`HookInput(hook_name, correlation_id, source_event_id, data)`。
+- 出参：`HookOutput(hook_name, status, reason, data)`。
+- 状态：`SUCCESS`、`FAILED`、`SKIPPED`。
+
+### 9.2 注册与触发
+
+`HookRegistry.register` 接收处理器、`trigger_events`、`condition` 和 `timeout_seconds`：
+
+- `trigger_events`：可触发该钩子的事件类型集合。
+- `condition`：可选触发条件 `Event -> bool`，按事件载荷进一步筛选（例如只处理 `human_presence` 帧）。
+- `timeout_seconds`：该钩子独立的执行超时，超时返回 `FAILED(reason="hook_timeout")`；未设置则沿用总线处理器超时。
+
+`HookService` 监听全量事件，通过 `matching_hooks` 按事件类型与条件命中触发绑定，自动发布 `HookRequestedEvent`，执行后发布 `HookCompletedEvent`。
+
+内置钩子由 `register_default_hooks(registry, timeout_seconds=...)` 统一注册，组合根启动时自动装配，无需修改核心决策流。
+
+新增能力只需：
+
+1. 实现 `HookInput -> HookOutput` 处理器。
+2. 注册钩子名称、触发事件、触发条件和超时。
+3. 如需消费结果，订阅 `HookCompletedEvent`（或复用 `HookActionConsumer`）。
+
+不需要修改 PerceptionAgent 或 DecisionAgent 的核心流程。插件异常会被封装为 `FAILED`，不允许直接改写核心状态。
+
+### 9.3 结果消费端
+
+`HookActionConsumer` 订阅 `HookCompletedEvent`，把成功结果映射为标准契约，闭环扩展能力：
+
+| 钩子 | 结果 |
+| --- | --- |
+| `TTS` | `ActionRequestedEvent`（`VOICE_PROMPT`） |
+| `ALARM` | `ActionRequestedEvent`（`ALARM`） |
+| `HUMAN_PRESENCE_WAKEUP` | `ActionRequestedEvent`（`VOICE_PROMPT` 欢迎语） |
+| `POINTS` | `MetricRecordedEvent`（`points.awarded`） |
+| `BAG_TEAR_DETECTION` | `MetricRecordedEvent`（`bag.tear_detected`） |
+
+动作事件由输出设备适配器执行，指标事件由指标后端采集；消费端只发布事件，不直接操作设备。
+
+## 10. 配置
+
+配置文件示例见 [.env.example](.env.example)。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TRASH_AGENT_RUN_MODE` | `simulation` | `simulation` 或 `hardware` |
+| `TRASH_AGENT_TERMINAL_ID` | `terminal-01` | 单终端标识 |
+| `TRASH_AGENT_SENSOR_SOURCE` | `generic` | 硬件来源追踪标识 |
+| `TRASH_AGENT_MODEL_BASE_URL` | 空 | 可选模型服务地址 |
+| `TRASH_AGENT_MODEL_NAME` | 空 | 可选模型逻辑名 |
+| `TRASH_AGENT_LOG_LEVEL` | `INFO` | `DEBUG/INFO/WARNING/ERROR` |
+| `TRASH_AGENT_SQLITE_PATH` | `data/trash_agent.db` | SQLite 文件路径 |
+| `TRASH_AGENT_BUS_QUEUE_SIZE` | `1024` | 有界事件队列容量 |
+| `TRASH_AGENT_HANDLER_TIMEOUT_SECONDS` | `5.0` | 单个事件处理器超时 |
+| `TRASH_AGENT_HOOK_TIMEOUT_SECONDS` | `3.0` | 单个钩子处理器独立超时，留空则沿用总线超时 |
+
+模型地址当前只保存配置，不发起推理请求。硬件地址、厂商协议和凭据不写入代码。
+
+## 11. 环境、安装与运行
+
+### 11.1 环境前置
+
+- Python 3.11+。
+- Git。
+- 模拟模式不需要 GPU、硬件驱动或外部服务凭据。
+- 硬件模式需要目标设备、厂商驱动和相应权限；当前版本尚未实现驱动。
+
+### 11.2 依赖
+
+运行时直接依赖：
+
+- `pydantic>=2.7,<3`。
+- `pydantic-settings>=2.2,<3`。
+
+开发依赖：
+
+- `pytest>=8,<9`。
+- `pytest-asyncio>=0.23,<1`。
+
+异步总线、SQLite、JSON 日志和指标底座均使用 Python 标准库，没有引入 Web 框架、模型 SDK 或硬件 SDK。
+
+### 11.3 Windows PowerShell
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\.venv\Scripts\python.exe -m trash_agent
+```
+
+启动后终端等待事件，按 `Ctrl+C` 停止。停止事件会先完成分发和持久化，再关闭总线。
+
+运行测试：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
+
+切换硬件骨架模式：
+
+```dotenv
+TRASH_AGENT_RUN_MODE=hardware
+TRASH_AGENT_SENSOR_SOURCE=generic
+```
+
+该模式只验证适配器生命周期，不连接真实设备。
+
+## 12. 开发迭代路线
+
+### 一期：系统底座
+
+- [x] 单终端边界与模拟/硬件双模式抽象。
+- [x] DDD 风格目录和依赖约束。
+- [x] Pydantic 事件枚举与全部消息契约。
+- [x] 有界异步消息总线、超时和异常事件。
+- [x] Agent 抽象基类与三个 Agent 占位骨架。
+- [x] 传感器、模型、输出设备、日志和指标适配端口。
+- [x] `.env` 配置、模型地址和日志等级。
+- [x] Repository 抽象与 SQLite 默认实现。
+- [x] 结构化事件日志、发布指标和错误打点。
+- [x] 固定入参/出参的钩子注册、事件触发和异常隔离。
+- [x] 启动编排、优雅停止和基础测试。
+
+### 二期：插件化新增能力
+
+- [x] 人体感应唤醒钩子。
+- [x] 破袋识别钩子。
+- [x] 积分钩子。
+- [x] TTS 语音钩子。
+- [x] 告警钩子。
+- [x] 钩子触发条件配置化和独立超时策略。
+- [x] 基于 `HookCompletedEvent` 的扩展能力消费端。
+
+### 三期：分类决策闭环
+
+- [x] 传感器帧归一化为 `PerceptionNormalizedEvent`（字段透传 + 置信度抽取）。
+- [x] 规则决策：`WasteCategory` → 投放口映射，输出开门、记录、语音与告警。
+- [x] 模拟输出设备适配器，确认动作完成并闭环 `ActionCompletedEvent`。
+- [ ] 感知归一化按模态注入策略（摄像头 / 称重 / 人体感应）。
+- [ ] 模型推理接入 `ModelAdapter`，替换规则决策。
+- [ ] 真实硬件驱动（串口 / GPIO / 摄像头）与硬件输出设备。
+- [ ] 终端管理前端或远程运维接口。
